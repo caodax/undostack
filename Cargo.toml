@@ -1,0 +1,20 @@
+[package]
+name = "undostack"
+version = "0.1.0"
+edition = "2021"
+description = "Local, step-by-step undo for AI coding agents. Snapshot, inspect, and roll back just the step that went wrong."
+license = "MIT"
+repository = "https://github.com/caodax/undostack"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "undostack"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

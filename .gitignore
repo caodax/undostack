@@ -1,0 +1,5 @@
+/target/
+/.undostack/
+/tests/.drill-*/
+__pycache__/
+*.pyc

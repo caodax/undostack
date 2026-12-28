@@ -189,8 +189,16 @@ def check_snapshot_file(sandbox: Path, snapshot_id: int) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def display_binary(path: Path) -> str:
+    try:
+        return path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        # UNDOSTACK_BIN may point at an installed binary outside the repository.
+        return f"{path.name} (UNDOSTACK_BIN outside the repository)"
+
+
 def run_drill(binary: Path, sandbox: Path) -> None:
-    print(f"Binary: {binary.relative_to(REPO_ROOT).as_posix()}")
+    print(f"Binary: {display_binary(binary)}")
     print(f"Sandbox: tests/{sandbox.name}")
     print("All project writes in this drill stay inside the sandbox above.")
     print()

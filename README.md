@@ -128,9 +128,10 @@ Snapshots are stored in `.undostack/` inside the directory where you run the com
 - **Scope:** only the current directory is captured. Stored paths are relative and validated; absolute paths, `..`, backslashes, `:`, control characters, and excluded directory names are rejected.
 - **Exclusions:** entries named `.git`, `node_modules`, `.undostack`, `dist`, and `build` are skipped at every depth and are never read, written, or deleted. Undo will not touch anything inside them.
 - **Symlinks:** symbolic links and special files are ignored and never followed. Restore refuses to proceed if a symbolic link blocks a destination or parent path.
-- **What is restored:** regular file bytes only. Executable bits, ownership, timestamps, and empty directories are not tracked. Undo may remove directories that become empty after its file deletions, or clear a directory whose files are all scheduled for deletion so a restored file can take its place. A snapshot aborts if the working tree contains a non-UTF-8 file name.
+- **What is restored:** regular file bytes only. Executable bits, ownership, timestamps, and empty directories are not tracked. Undo may remove directories that become empty after its file deletions, or clear a directory whose files are all scheduled for deletion so a restored file can take its place. A snapshot aborts if the working tree contains a non-UTF-8 file name, or a name that metadata cannot store (one containing a backslash, a colon, or a control character).
 - **Exact target state:** `undo --yes` removes tracked working-tree files that are absent from the target snapshot. Review the plan before applying it. The safety snapshot is your path back.
-- **Corruption checks:** metadata must parse and match the schema; paths and hashes must be valid; every referenced blob must exist with the recorded size and matching SHA-256. A corrupt snapshot or object exits 1 before any project file or safety snapshot is written.
+- **Corruption checks:** metadata must parse and match the schema; a listed file path may not also be the parent directory of another listed file; paths and hashes must be valid; every referenced blob must exist with the recorded size and matching SHA-256. A corrupt snapshot or object exits 1 before any project file or safety snapshot is written.
+- **Case-insensitive filesystems:** on Windows and on case-insensitive macOS volumes, `undo --yes` refuses before writing anything (exit 1) if the target snapshot contains paths that differ only by letter case, because they would resolve to the same file or directory.
 - **Failure handling:** if an I/O failure happens during apply after the safety snapshot exists, `undostack` exits 1 and prints the command to restore the safety snapshot. The working tree may be partially changed at that point.
 - **Concurrency:** there is no lock file and no daemon. Do not run multiple mutating commands at the same time. A multi-file snapshot is not an atomic point-in-time image; if a source file changes while it is being stored, `snap` fails and asks you to retry.
 - **Not a backup system:** `.undostack/` lives inside the project. Disk loss, deletion of the project, or deletion of `.undostack/` also loses the history. It does not replace Git or filesystem backups.
@@ -241,9 +242,10 @@ cargo build --release --offline
 - 只操作运行命令的当前目录；快照内路径全部是相对路径，并拒绝绝对路径、`..`、反斜杠、冒号、控制字符和被排除的目录名。
 - 名字为 `.git`、`node_modules`、`.undostack`、`dist`、`build` 的条目在任意深度都被跳过，不读、不写、不删；撤销也不会碰它们。
 - 符号链接和特殊文件不追踪、不跟随；如果目标位置或父路径被符号链接挡住，恢复会在写入前拒绝。
-- 只还原普通文件的字节内容，不记录可执行位、属主、时间戳和空目录；撤销时可能清理变空的目录，或清掉文件全部在待删除列表里的目录，以便放回目标文件。工作区出现非 UTF-8 文件名时，快照会直接失败。
+- 只还原普通文件的字节内容，不记录可执行位、属主、时间戳和空目录；撤销时可能清理变空的目录，或清掉文件全部在待删除列表里的目录，以便放回目标文件。工作区出现非 UTF-8 文件名，或文件名带反斜杠、冒号、控制字符等无法写入元数据的字符时，快照会直接失败。
 - `undo --yes` 会把工作区还原成目标快照的精确文件集合：目标快照里没有的普通文件会被删除（包括快照之后新增的文件），所以执行前请先看计划；安全快照保证可以撤回。
-- 损坏检查：元数据必须能解析且符合结构，路径与哈希必须合法，每个被引用的 blob 必须存在、大小正确且 SHA-256 一致。发现损坏时退出 1，并在写入任何项目文件或安全快照之前停止。
+- 损坏检查：元数据必须能解析且符合结构，同一路径不能既是文件又是另一个文件的父目录，路径与哈希必须合法，每个被引用的 blob 必须存在、大小正确且 SHA-256 一致。发现损坏时退出 1，并在写入任何项目文件或安全快照之前停止。
+- 不区分大小写的文件系统：在 Windows 以及默认不区分大小写的 macOS 卷上，如果目标快照里存在仅大小写不同的路径，`undo --yes` 会在写入任何内容之前直接拒绝（退出 1），避免它们落到同一个文件或目录上。
 - 没有锁文件，也没有守护进程；不要并发运行多个会写状态的命令。多文件快照不是全局原子时点：如果打包过程中源文件又发生变化，`snap` 会失败并提示重试。
 - 如果写回阶段在安全快照之后发生 I/O 失败，命令退出 1，并给出恢复安全快照的命令；此时工作区可能已被部分修改。
 - 它不是完整备份系统，也不能替代 Git：`.undostack/` 就在项目里，磁盘损坏、项目被删或 `.undostack/` 被删，历史也会一起丢失。

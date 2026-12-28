@@ -58,13 +58,15 @@ fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(AppError::Usage(message)) => {
-            eprintln!("error: {}", message);
-            eprintln!();
-            eprint!("{}", usage());
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {}", message);
+            let _ = writeln!(stderr);
+            let _ = write!(stderr, "{}", usage());
             2
         }
         Err(AppError::Corrupt(message)) | Err(AppError::Failure(message)) => {
-            eprintln!("error: {}", message);
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {}", message);
             1
         }
     };
@@ -87,8 +89,7 @@ fn run() -> AppResult<()> {
         return Err(usage_error("missing command"));
     }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        print!("{}", usage());
-        return Ok(());
+        return print_stdout(usage());
     }
 
     let rest = &args[1..];
@@ -98,6 +99,33 @@ fn run() -> AppResult<()> {
         "diff" => cli_diff(rest),
         "undo" => cli_undo(rest),
         other => Err(usage_error(format!("unknown command: {}", other))),
+    }
+}
+
+// Formats an I/O error with English-only text so terminal output stays English
+// regardless of the operating system's display language.
+fn describe_io(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{:?} (os error {})", error.kind(), code),
+        None => format!("{:?}", error.kind()),
+    }
+}
+
+// Writes text to stdout and flushes it. A closed pipe (for example, piping into
+// `head`) ends output quietly instead of panicking.
+fn print_stdout(text: &str) -> AppResult<()> {
+    let mut stdout = io::stdout().lock();
+    let mut result = stdout.write_all(text.as_bytes());
+    if result.is_ok() {
+        result = stdout.flush();
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(failure(format!(
+            "cannot write to stdout: {}",
+            describe_io(&error)
+        ))),
     }
 }
 
@@ -127,8 +155,8 @@ Options:
 Behavior:
   undo without --dry-run or --yes only prints the plan and never writes files.
   Snapshot ids are positive integers. Snapshots live in .undostack/ in the
-  current directory. Directories named .git, node_modules, .undostack, dist,
-  and build are skipped at every depth.
+  current directory. Entries named .git, node_modules, .undostack, dist, and
+  build are skipped at every depth (case-insensitive).
 
 Exit codes:
   0  success
@@ -138,7 +166,12 @@ Exit codes:
 }
 
 fn current_dir() -> AppResult<PathBuf> {
-    env::current_dir().map_err(|e| failure(format!("cannot determine current directory: {}", e)))
+    env::current_dir().map_err(|e| {
+        failure(format!(
+            "cannot determine current directory: {}",
+            describe_io(&e)
+        ))
+    })
 }
 
 fn parse_id(text: &str) -> AppResult<u64> {
@@ -172,8 +205,7 @@ fn cli_snap(args: &[String]) -> AppResult<()> {
     validate_label(&label).map_err(|reason| usage_error(format!("invalid label: {}", reason)))?;
     let root = current_dir()?;
     let output = cmd_snap(&root, &label, json)?;
-    print!("{}", output);
-    Ok(())
+    print_stdout(&output)
 }
 
 fn cli_list(args: &[String]) -> AppResult<()> {
@@ -189,8 +221,7 @@ fn cli_list(args: &[String]) -> AppResult<()> {
     }
     let root = current_dir()?;
     let output = cmd_list(&root, json)?;
-    print!("{}", output);
-    Ok(())
+    print_stdout(&output)
 }
 
 fn cli_diff(args: &[String]) -> AppResult<()> {
@@ -210,8 +241,7 @@ fn cli_diff(args: &[String]) -> AppResult<()> {
     let id = id.ok_or_else(|| usage_error("diff requires a snapshot id"))?;
     let root = current_dir()?;
     let output = cmd_diff(&root, id, json)?;
-    print!("{}", output);
-    Ok(())
+    print_stdout(&output)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,8 +285,7 @@ fn cli_undo(args: &[String]) -> AppResult<()> {
     };
     let root = current_dir()?;
     let output = cmd_undo(&root, id, mode, json)?;
-    print!("{}", output);
-    Ok(())
+    print_stdout(&output)
 }
 
 fn validate_label(label: &str) -> std::result::Result<(), String> {
@@ -368,6 +397,7 @@ struct FileEntry {
 
 type FileMap = BTreeMap<String, FileEntry>;
 
+#[derive(Debug)]
 struct SnapshotMeta {
     id: u64,
     label: String,
@@ -540,12 +570,15 @@ fn capture_working_tree(root: &Path) -> AppResult<Capture> {
 fn walk_working_tree(dir: &Path, rel_dir: &str, capture: &mut Capture) -> AppResult<()> {
     let reader = fs::read_dir(dir).map_err(|e| {
         if rel_dir.is_empty() {
-            failure(format!("cannot read current directory: {}", e))
+            failure(format!(
+                "cannot read current directory: {}",
+                describe_io(&e)
+            ))
         } else {
             failure(format!(
                 "cannot read directory {}: {}",
                 json_string(rel_dir),
-                e
+                describe_io(&e)
             ))
         }
     })?;
@@ -555,7 +588,7 @@ fn walk_working_tree(dir: &Path, rel_dir: &str, capture: &mut Capture) -> AppRes
             failure(format!(
                 "cannot list directory {}: {}",
                 if rel_dir.is_empty() { "." } else { rel_dir },
-                e
+                describe_io(&e)
             ))
         })?);
     }
@@ -566,7 +599,7 @@ fn walk_working_tree(dir: &Path, rel_dir: &str, capture: &mut Capture) -> AppRes
             failure(format!(
                 "cannot inspect an entry in {}: {}",
                 if rel_dir.is_empty() { "." } else { rel_dir },
-                e
+                describe_io(&e)
             ))
         })?;
         if file_type.is_symlink() {
@@ -585,6 +618,17 @@ fn walk_working_tree(dir: &Path, rel_dir: &str, capture: &mut Capture) -> AppRes
         if is_skipped_name(name) {
             continue;
         }
+        // Names that snapshot metadata cannot represent (for example, names
+        // containing a backslash, a colon, or a control character) would make
+        // the stored snapshot unreadable, so refuse them before storing anything.
+        if let Err(reason) = validate_rel_path(name) {
+            return Err(failure(format!(
+                "working tree contains an unsupported name {} in {}: {}",
+                json_string(name),
+                if rel_dir.is_empty() { "." } else { rel_dir },
+                reason
+            )));
+        }
         let rel = if rel_dir.is_empty() {
             name.to_string()
         } else {
@@ -595,7 +639,7 @@ fn walk_working_tree(dir: &Path, rel_dir: &str, capture: &mut Capture) -> AppRes
             walk_working_tree(&path, &rel, capture)?;
         } else if file_type.is_file() {
             let bytes = fs::read(&path)
-                .map_err(|e| failure(format!("failed to read {}: {}", rel, e)))?;
+                .map_err(|e| failure(format!("failed to read {}: {}", rel, describe_io(&e))))?;
             let hash = sha256_hex(&bytes);
             let size = bytes.len() as u64;
             capture.files.insert(
@@ -636,7 +680,11 @@ fn ensure_object_blobs(root: &Path, capture: &Capture) -> AppResult<(u64, u64)> 
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let source = rel_to_path(root, source_rel);
                 let bytes = fs::read(&source).map_err(|e| {
-                    failure(format!("failed to read {}: {}", source_rel, e))
+                    failure(format!(
+                        "failed to read {}: {}",
+                        source_rel,
+                        describe_io(&e)
+                    ))
                 })?;
                 if bytes.len() as u64 != *size || sha256_hex(&bytes) != *hash {
                     return Err(failure(format!(
@@ -652,7 +700,8 @@ fn ensure_object_blobs(root: &Path, capture: &Capture) -> AppResult<(u64, u64)> 
             Err(e) => {
                 return Err(failure(format!(
                     "cannot inspect object {}: {}",
-                    hash, e
+                    hash,
+                    describe_io(&e)
                 )));
             }
         }
@@ -671,12 +720,19 @@ fn read_verified_object(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(format!("missing object {}", hash));
         }
-        Err(e) => return Err(format!("cannot inspect object {}: {}", hash, e)),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect object {}: {}",
+                hash,
+                describe_io(&e)
+            ))
+        }
     };
     if !metadata.file_type().is_file() {
         return Err(format!("object {} is not a regular file", hash));
     }
-    let bytes = fs::read(&path).map_err(|e| format!("cannot read object {}: {}", hash, e))?;
+    let bytes =
+        fs::read(&path).map_err(|e| format!("cannot read object {}: {}", hash, describe_io(&e)))?;
     if bytes.len() as u64 != expected_size {
         return Err(format!("object {} has the wrong size", hash));
     }
@@ -763,11 +819,15 @@ fn write_snapshot(root: &Path, meta: &SnapshotMeta) -> AppResult<()> {
 
 fn write_atomic(root: &Path, destination: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
     let tmp_dir = root.join(APP_DIR).join(TMP_DIR);
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("cannot create temporary storage directory: {}", e))?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| {
+        format!(
+            "cannot create temporary storage directory: {}",
+            describe_io(&e)
+        )
+    })?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create destination directory: {}", e))?;
+            .map_err(|e| format!("cannot create destination directory: {}", describe_io(&e)))?;
     }
     let sequence = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let temporary = tmp_dir.join(format!("{}-{}.tmp", process::id(), sequence));
@@ -780,11 +840,11 @@ fn write_atomic(root: &Path, destination: &Path, bytes: &[u8]) -> std::result::R
     })();
     if let Err(e) = write_result {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("cannot write temporary file: {}", e));
+        return Err(format!("cannot write temporary file: {}", describe_io(&e)));
     }
     if let Err(e) = fs::rename(&temporary, destination) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("cannot move file into place: {}", e));
+        return Err(format!("cannot move file into place: {}", describe_io(&e)));
     }
     Ok(())
 }
@@ -797,7 +857,7 @@ fn list_snapshot_ids(root: &Path) -> AppResult<Vec<u64>> {
         Err(e) => {
             return Err(corrupt(format!(
                 "cannot inspect snapshot directory: {}",
-                e
+                describe_io(&e)
             )));
         }
     };
@@ -805,13 +865,17 @@ fn list_snapshot_ids(root: &Path) -> AppResult<Vec<u64>> {
         return Err(corrupt("snapshot directory is not a directory"));
     }
     let reader = fs::read_dir(&directory)
-        .map_err(|e| corrupt(format!("cannot read snapshot directory: {}", e)))?;
+        .map_err(|e| corrupt(format!("cannot read snapshot directory: {}", describe_io(&e))))?;
     let mut ids = Vec::new();
     for entry in reader {
-        let entry = entry.map_err(|e| corrupt(format!("cannot list snapshot directory: {}", e)))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|e| corrupt(format!("cannot inspect snapshot directory entry: {}", e)))?;
+        let entry = entry
+            .map_err(|e| corrupt(format!("cannot list snapshot directory: {}", describe_io(&e))))?;
+        let file_type = entry.file_type().map_err(|e| {
+            corrupt(format!(
+                "cannot inspect snapshot directory entry: {}",
+                describe_io(&e)
+            ))
+        })?;
         let name_os = entry.file_name();
         let name = name_os
             .to_str()
@@ -853,7 +917,7 @@ fn load_snapshot_existing(root: &Path, id: u64) -> AppResult<SnapshotMeta> {
         Err(e) => {
             return Err(corrupt_snapshot(
                 id,
-                format!("snapshot file cannot be read: {}", e),
+                format!("snapshot file cannot be read: {}", describe_io(&e)),
             ));
         }
     };
@@ -924,6 +988,24 @@ fn parse_snapshot(text: &str, expected_id: u64) -> std::result::Result<SnapshotM
             .is_some()
         {
             return Err(format!("duplicate file path in snapshot: {}", path));
+        }
+    }
+
+    for path in files.keys() {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for component in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if files.contains_key(&prefix) {
+                return Err(format!(
+                    "file path {} is nested under another file path {}",
+                    json_string(path),
+                    json_string(&prefix)
+                ));
+            }
         }
     }
 
@@ -1291,7 +1373,7 @@ fn cmd_undo(root: &Path, id: u64, mode: UndoMode, json: bool) -> AppResult<Strin
             }
 
             // Fail before creating a safety snapshot if a path conflict blocks the restore.
-            check_apply_conflicts(root, &initial_plan)?;
+            check_apply_conflicts(root, &meta.files, &initial_plan)?;
 
             let label = format!("auto: before undo #{}", meta.id);
             let safety = create_snapshot(root, &label)?;
@@ -1321,13 +1403,62 @@ struct Preflight {
     dirs_to_clear: BTreeSet<String>,
 }
 
-fn check_apply_conflicts(root: &Path, plan: &[Change]) -> AppResult<Preflight> {
+// Reports whether paths under root are resolved case-insensitively, as on
+// default Windows and macOS volumes. It compares lookups of the same directory
+// under two spellings and writes nothing.
+fn filesystem_is_case_insensitive(root: &Path) -> bool {
+    let lower = root.join(APP_DIR);
+    let upper = root.join(APP_DIR.to_ascii_uppercase());
+    match (fs::canonicalize(&lower), fs::canonicalize(&upper)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => cfg!(any(windows, target_os = "macos")),
+    }
+}
+
+fn check_apply_conflicts(
+    root: &Path,
+    target: &FileMap,
+    plan: &[Change],
+) -> AppResult<Preflight> {
     let delete_set: BTreeSet<&str> = plan
         .iter()
         .filter(|change| change.kind == ChangeKind::Delete)
         .map(|change| change.path.as_str())
         .collect();
     let mut dirs_to_clear = BTreeSet::new();
+
+    // On a case-insensitive filesystem, two paths that differ only by letter
+    // case name the same file or directory. Restoring the target would then
+    // silently overwrite one with the other, so refuse before writing anything.
+    // Every path in the target is checked, including files that already match
+    // the working tree and therefore need no change in the plan.
+    if filesystem_is_case_insensitive(root) {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        for path in target.keys() {
+            let parts: Vec<&str> = path.split('/').collect();
+            let mut exact = String::new();
+            for (index, component) in parts.iter().enumerate() {
+                if index > 0 {
+                    exact.push('/');
+                }
+                exact.push_str(component);
+                let folded = exact.to_lowercase();
+                match seen.get(&folded) {
+                    Some(previous) if *previous != exact => {
+                        return Err(failure(format!(
+                            "cannot apply the plan: {} and {} collide on a case-insensitive filesystem",
+                            json_string(previous),
+                            json_string(&exact)
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert(folded, exact.clone());
+                    }
+                }
+            }
+        }
+    }
 
     for change in plan
         .iter()
@@ -1375,7 +1506,7 @@ fn check_apply_conflicts(root: &Path, plan: &[Change]) -> AppResult<Preflight> {
                     return Err(failure(format!(
                         "cannot inspect a parent of {}: {}",
                         json_string(&change.path),
-                        e
+                        describe_io(&e)
                     )));
                 }
             }
@@ -1417,7 +1548,7 @@ fn check_apply_conflicts(root: &Path, plan: &[Change]) -> AppResult<Preflight> {
                 return Err(failure(format!(
                     "cannot inspect destination {}: {}",
                     json_string(&change.path),
-                    e
+                    describe_io(&e)
                 )));
             }
         }
@@ -1436,7 +1567,7 @@ fn directory_can_be_cleared(
         failure(format!(
             "cannot inspect directory {}: {}",
             json_string(rel),
-            e
+            describe_io(&e)
         ))
     })?;
     for entry in reader {
@@ -1444,14 +1575,14 @@ fn directory_can_be_cleared(
             failure(format!(
                 "cannot list directory {}: {}",
                 json_string(rel),
-                e
+                describe_io(&e)
             ))
         })?;
         let file_type = entry.file_type().map_err(|e| {
             failure(format!(
                 "cannot inspect an entry in {}: {}",
                 json_string(rel),
-                e
+                describe_io(&e)
             ))
         })?;
         if file_type.is_symlink() {
@@ -1482,7 +1613,7 @@ fn directory_can_be_cleared(
 }
 
 fn apply_plan(root: &Path, meta: &SnapshotMeta, plan: &[Change]) -> AppResult<()> {
-    let preflight = check_apply_conflicts(root, plan)?;
+    let preflight = check_apply_conflicts(root, &meta.files, plan)?;
 
     for change in plan
         .iter()
@@ -1493,7 +1624,7 @@ fn apply_plan(root: &Path, meta: &SnapshotMeta, plan: &[Change]) -> AppResult<()
             failure(format!(
                 "failed to delete {}: {}",
                 json_string(&change.path),
-                e
+                describe_io(&e)
             ))
         })?;
         prune_empty_parents(root, &change.path);
@@ -1508,7 +1639,7 @@ fn apply_plan(root: &Path, meta: &SnapshotMeta, plan: &[Change]) -> AppResult<()
                 return Err(failure(format!(
                     "failed to clear directory {}: {}",
                     json_string(rel),
-                    e
+                    describe_io(&e)
                 )));
             }
         }
@@ -1537,7 +1668,7 @@ fn apply_plan(root: &Path, meta: &SnapshotMeta, plan: &[Change]) -> AppResult<()
                 failure(format!(
                     "failed to create a parent directory for {}: {}",
                     json_string(&change.path),
-                    e
+                    describe_io(&e)
                 ))
             })?;
         }
@@ -2205,6 +2336,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_metadata_rejects_nested_file_paths() {
+        let hash = "a".repeat(64);
+        let text = format!(
+            "{{\"version\":1,\"id\":1,\"label\":\"ok\",\"time\":\"2026-01-01T00:00:00Z\",\"files\":[{{\"path\":\"a\",\"hash\":\"{hash}\",\"size\":1}},{{\"path\":\"a/b\",\"hash\":\"{hash}\",\"size\":2}}]}}",
+            hash = hash
+        );
+        let error = parse_snapshot(&text, 1).expect_err("nested file paths must be rejected");
+        assert!(
+            error.contains("nested under another file path"),
+            "unexpected error: {}",
+            error
+        );
+        let okay = format!(
+            "{{\"version\":1,\"id\":1,\"label\":\"ok\",\"time\":\"2026-01-01T00:00:00Z\",\"files\":[{{\"path\":\"a\",\"hash\":\"{hash}\",\"size\":1}},{{\"path\":\"ab/c\",\"hash\":\"{hash}\",\"size\":2}}]}}",
+            hash = hash
+        );
+        assert!(parse_snapshot(&okay, 1).is_ok());
     }
 
     #[test]

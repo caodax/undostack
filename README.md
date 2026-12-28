@@ -49,6 +49,7 @@ Snapshots the current directory as the next sequential snapshot (ids start at 1)
 - Symbolic links and special files are skipped. Empty directories are not recorded.
 - Labels must be non-empty, at most 120 characters, and contain no control characters.
 - Identical file contents are stored once as SHA-256 blobs. Repeated snapshots reuse existing blobs.
+- Snapshot ids are allocated from the files in `.undostack/snapshots/`, so a corrupt snapshot keeps its id reserved without blocking new snapshots. The change list is computed against the newest earlier snapshot whose metadata still loads, falling back to an empty baseline only if none loads.
 
 ### `undostack list [--json]`
 
@@ -56,6 +57,7 @@ Lists snapshots in id order: id, UTC time, number of files changed since the pre
 
 - The first snapshot is compared with an empty baseline, so its changed count equals the number of tracked files it contains.
 - Later snapshots count added, modified, and deleted paths relative to the previous snapshot.
+- If any snapshot's metadata is corrupt, `list` exits 1 and names that snapshot. `list` reads every snapshot by design; `snap` and commands aimed at a healthy snapshot are unaffected.
 
 ### `undostack diff <id> [--json]`
 
@@ -130,7 +132,7 @@ Snapshots are stored in `.undostack/` inside the directory where you run the com
 - **Symlinks:** symbolic links and special files are ignored and never followed. Restore refuses to proceed if a symbolic link blocks a destination or parent path.
 - **What is restored:** regular file bytes only. Executable bits, ownership, timestamps, and empty directories are not tracked. Undo may remove directories that become empty after its file deletions, or clear a directory whose files are all scheduled for deletion so a restored file can take its place. A snapshot aborts if the working tree contains a non-UTF-8 file name, or a name that metadata cannot store (one containing a backslash, a colon, or a control character).
 - **Exact target state:** `undo --yes` removes tracked working-tree files that are absent from the target snapshot. Review the plan before applying it. The safety snapshot is your path back.
-- **Corruption checks:** metadata must parse and match the schema; a listed file path may not also be the parent directory of another listed file; paths and hashes must be valid; every referenced blob must exist with the recorded size and matching SHA-256. A corrupt snapshot or object exits 1 before any project file or safety snapshot is written.
+- **Corruption checks:** metadata must parse and match the schema; a listed file path may not also be the parent directory of another listed file; paths and hashes must be valid; every referenced blob must exist with the recorded size and matching SHA-256. A command that targets a corrupt snapshot or object exits 1 before writing any project file or safety snapshot. A corrupt snapshot does not block `snap` or an `undo --yes` aimed at a different snapshot: it keeps its id reserved, and the delta baseline skips it in favor of the newest earlier readable snapshot. `list` reads every snapshot, so it still exits 1 on any corrupt entry.
 - **Case-insensitive filesystems:** on Windows and on case-insensitive macOS volumes, `undo --yes` refuses before writing anything (exit 1) if the target snapshot contains paths that differ only by letter case, because they would resolve to the same file or directory.
 - **Failure handling:** if an I/O failure happens during apply after the safety snapshot exists, `undostack` exits 1 and prints the command to restore the safety snapshot. The working tree may be partially changed at that point.
 - **Concurrency:** there is no lock file and no daemon. Do not run multiple mutating commands at the same time. A multi-file snapshot is not an atomic point-in-time image; if a source file changes while it is being stored, `snap` fails and asks you to retry.
@@ -211,8 +213,8 @@ cargo build --release --offline
 
 只实现下面五个命令，每个都支持 `--json`。
 
-1. `undostack snap "<label>" [--json]`：把当前目录打成下一个序号快照（序号从 1 开始），记录标签和 UTC 时间。任意深度下名字为 `.git`、`node_modules`、`.undostack`、`dist`、`build` 的条目都会跳过（不区分大小写）。符号链接和特殊文件不记录，空目录不记录。标签不能为空，最多 120 个字符，不能含控制字符。相同内容只存一份 blob。
-2. `undostack list [--json]`：按序号列出快照的 ID、UTC 时间、相对上一个快照变化的文件数和标签。第一个快照与空基线比较，所以变化数等于它包含的文件数；后面的快照统计相对上一个快照的新增、修改、删除路径数。
+1. `undostack snap "<label>" [--json]`：把当前目录打成下一个序号快照（序号从 1 开始），记录标签和 UTC 时间。任意深度下名字为 `.git`、`node_modules`、`.undostack`、`dist`、`build` 的条目都会跳过（不区分大小写）。符号链接和特殊文件不记录，空目录不记录。标签不能为空，最多 120 个字符，不能含控制字符。相同内容只存一份 blob。快照序号按 `.undostack/snapshots/` 里已有的快照文件分配，损坏的快照会保留自己的序号，不会卡住新快照；变更统计相对更早的、元数据仍可读取的最新快照计算，都读不到时才退回空基线。
+2. `undostack list [--json]`：按序号列出快照的 ID、UTC 时间、相对上一个快照变化的文件数和标签。第一个快照与空基线比较，所以变化数等于它包含的文件数；后面的快照统计相对上一个快照的新增、修改、删除路径数。只要有一个快照元数据损坏，`list` 就会退出 1 并指明该快照（它本来就要读取全部快照）；`snap` 以及针对健康快照的命令不受影响。
 3. `undostack diff <id> [--json]`：只读。列出目标快照与当前工作区之间的差异：`restore` 表示快照里有但当前缺失，`overwrite` 表示两边都有但内容不同，`delete` 表示当前有但快照里没有。会先校验快照元数据和 blob，再打印清单，不写任何文件。
 4. `undostack undo <id> --dry-run [--json]`：只打印撤销计划，标明每个文件会 `restore`、`overwrite` 还是 `delete`，结尾明确写着 `Dry run: no files were modified.`，退出码 0，不动任何文件。
 5. `undostack undo <id> --yes [--json]`：真正还原。先校验目标快照和所有引用到的 blob；如果当前状态已经与目标一致，就只报告无需改动，不写文件也不新建安全快照；否则先把当前状态打成安全快照（标签固定为 `auto: before undo #<id>`），再删除目标快照里没有的文件、还原缺失文件、覆盖内容不同的文件。输出会打印安全快照的 ID，用 `undostack undo <安全快照ID> --yes` 即可把这次撤销再撤回来。如果写回阶段在安全快照之后发生错误，命令退出 1，错误信息里会给出恢复命令。
@@ -244,7 +246,7 @@ cargo build --release --offline
 - 符号链接和特殊文件不追踪、不跟随；如果目标位置或父路径被符号链接挡住，恢复会在写入前拒绝。
 - 只还原普通文件的字节内容，不记录可执行位、属主、时间戳和空目录；撤销时可能清理变空的目录，或清掉文件全部在待删除列表里的目录，以便放回目标文件。工作区出现非 UTF-8 文件名，或文件名带反斜杠、冒号、控制字符等无法写入元数据的字符时，快照会直接失败。
 - `undo --yes` 会把工作区还原成目标快照的精确文件集合：目标快照里没有的普通文件会被删除（包括快照之后新增的文件），所以执行前请先看计划；安全快照保证可以撤回。
-- 损坏检查：元数据必须能解析且符合结构，同一路径不能既是文件又是另一个文件的父目录，路径与哈希必须合法，每个被引用的 blob 必须存在、大小正确且 SHA-256 一致。发现损坏时退出 1，并在写入任何项目文件或安全快照之前停止。
+- 损坏检查：元数据必须能解析且符合结构，同一路径不能既是文件又是另一个文件的父目录，路径与哈希必须合法，每个被引用的 blob 必须存在、大小正确且 SHA-256 一致。针对损坏快照或对象的命令会在写入任何项目文件或安全快照之前退出 1。损坏的快照不会阻塞 `snap`，也不会阻塞针对其它快照的 `undo --yes`：它继续占用自己的序号，计算变更时会跳过它，改用更早的、可读取的最新快照作为基线；`list` 需要读取全部快照，所以只要存在损坏条目仍会退出 1 并指出是哪一个。
 - 不区分大小写的文件系统：在 Windows 以及默认不区分大小写的 macOS 卷上，如果目标快照里存在仅大小写不同的路径，`undo --yes` 会在写入任何内容之前直接拒绝（退出 1），避免它们落到同一个文件或目录上。
 - 没有锁文件，也没有守护进程；不要并发运行多个会写状态的命令。多文件快照不是全局原子时点：如果打包过程中源文件又发生变化，`snap` 会失败并提示重试。
 - 如果写回阶段在安全快照之后发生 I/O 失败，命令退出 1，并给出恢复安全快照的命令；此时工作区可能已被部分修改。

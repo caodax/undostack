@@ -771,15 +771,27 @@ fn validate_snapshot_blobs(root: &Path, meta: &SnapshotMeta) -> AppResult<()> {
 
 fn create_snapshot(root: &Path, label: &str) -> AppResult<CreatedSnapshot> {
     validate_label(label).map_err(|reason| usage_error(format!("invalid label: {}", reason)))?;
-    let existing = load_all_snapshots(root)?;
-    let previous = existing.last();
-    let previous_id = previous.map(|meta| meta.id);
-    let next_id = match previous_id {
+
+    // Reserve ids from the snapshot directory listing alone. A snapshot whose
+    // metadata is corrupt keeps its id, but does not block creating a new one.
+    let existing_ids = list_snapshot_ids(root)?;
+    let next_id = match existing_ids.last() {
         Some(id) => id
             .checked_add(1)
             .ok_or_else(|| failure("snapshot id space is exhausted"))?,
         None => 1,
     };
+
+    // Compute the delta against the newest earlier snapshot whose metadata
+    // still loads. A corrupt snapshot only affects commands that target it.
+    let mut previous: Option<SnapshotMeta> = None;
+    for id in existing_ids.iter().rev() {
+        if let Ok(meta) = load_snapshot_existing(root, *id) {
+            previous = Some(meta);
+            break;
+        }
+    }
+    let previous_id = previous.as_ref().map(|meta| meta.id);
 
     let capture = capture_working_tree(root)?;
     let (new_blobs, reused_blobs) = ensure_object_blobs(root, &capture)?;
@@ -792,7 +804,10 @@ fn create_snapshot(root: &Path, label: &str) -> AppResult<CreatedSnapshot> {
     write_snapshot(root, &meta)?;
 
     let empty = FileMap::new();
-    let previous_files = previous.map(|item| &item.files).unwrap_or(&empty);
+    let previous_files = previous
+        .as_ref()
+        .map(|item| &item.files)
+        .unwrap_or(&empty);
     let deltas = diff_files(previous_files, &meta.files);
     Ok(CreatedSnapshot {
         meta,

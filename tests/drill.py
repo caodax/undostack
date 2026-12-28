@@ -380,6 +380,42 @@ def run_drill(binary: Path, sandbox: Path) -> None:
     print("[check] bad usage exited 2; corrupt snapshot exited 1 and wrote nothing")
     print()
 
+    # ------------------------------------------------------------------
+    # Isolation check: a corrupt snapshot must not block other snapshots.
+    # ------------------------------------------------------------------
+    print("[corruption isolation] Corrupt snapshot #99 must not block snap or undo of healthy snapshots")
+    result = run_cli(binary, sandbox, ["snap", "after-corrupt", "--json"], 0)
+    record = parse_record(result, "snap after-corrupt")
+    check(record["id"] == 100, "new snapshot should take the next id after corrupt snapshot #99")
+    check(record["action"] == "snapshot", "snap action must be 'snapshot'")
+    check(
+        status_map(record) == {"extra.txt": "added", "notes.txt": "modified", "temp.txt": "added"},
+        "delta after a corrupt snapshot should be computed against the newest readable snapshot (#4)",
+    )
+    check(len(blob_files(sandbox)) == 7, "snap after corrupt snapshot should reuse existing blobs")
+
+    result = run_cli(binary, sandbox, ["undo", "4", "--yes", "--json"], 0)
+    record = parse_record(result, "undo 4 --yes --json with corrupt snapshot #99 present")
+    check(record["id"] == 4 and record["action"] == "undo", "undo should target snapshot #4")
+    check(
+        status_map(record) == {"extra.txt": "delete", "notes.txt": "overwrite", "temp.txt": "delete"},
+        "undo plan for snapshot #4 should ignore the corrupt snapshot",
+    )
+    check(read_file(sandbox, "notes.txt") == "version 1\n", "undo to snapshot #4 did not restore version 1")
+    check(
+        not (sandbox / "extra.txt").exists() and not (sandbox / "temp.txt").exists(),
+        "undo to snapshot #4 left extra files behind",
+    )
+    safety_meta = check_snapshot_file(sandbox, 101)
+    check('"label": "auto: before undo #4"' in safety_meta, "safety snapshot #101 has the wrong label")
+    check_ignored_present(sandbox)
+
+    result = run_cli(binary, sandbox, ["list"], 1)
+    check("snapshot #99 is corrupt" in result.stderr, "list should name the corrupt snapshot and exit 1")
+    check(not result.stdout.strip(), "list must not print partial output when a snapshot is corrupt")
+    print("[check] corrupt #99 kept its id, snap #100 and undo of #4 worked, and list still reports #99")
+    print()
+
 
 def main() -> int:
     keep = os.environ.get("UNDOSTACK_DRILL_KEEP") == "1"
@@ -403,7 +439,7 @@ def main() -> int:
 
     if failed:
         return 1
-    print("DRILL PASSED: dry-run was read-only, undo restored snapshot #1, and safety snapshots were present and reversible.")
+    print("DRILL PASSED: dry-run was read-only, undo restored snapshot #1, safety snapshots were present and reversible, and a corrupt snapshot did not block other snapshots.")
     if keep:
         print(f"Sandbox kept at tests/{sandbox.name} (ignored by git).")
     return 0
